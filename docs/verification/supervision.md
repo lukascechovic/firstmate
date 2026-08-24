@@ -171,6 +171,20 @@ The Ahoy first-message boundary was reverified on 2026-07-22 with Pi 0.81.1 and 
 Marked current operational input and the two exact legacy compatibility shapes selected Bearings, while genuine near-miss captain messages remained real boundaries.
 The detailed reconciliation and task chronology stay in the private audit report and PR evidence.
 
+## Zero-usage compaction re-arm
+
+The zero-usage compaction re-arm in `.pi/extensions/fm-primary-turnend-guard.ts` was live-verified on 2026-08-24 with Pi 0.84.2 against the home's default local deployment (`llmserver/qwen3.8-27b-precache-vllm-w4a16`, 262,144-token window, no assistant usage reported in any response).
+
+The over-threshold case loaded a session seeded to 91% of the window with all-zero assistant usage, completed one live turn, and at the settle the guard re-armed Pi's own `compact()`: Pi reported `Compacted from 238,737 tokens` and appended a `compaction` entry to the session file, and the `session_compact` event re-emitted the startup digest through the session-start wrapper with the `--source compact` argument recorded by the lab's recorder.
+The same run kept the turn-end guard silent on an empty owned fleet: no `TURN WOULD END BLIND` line appeared, and the clean exit returned 0.
+
+The two negative controls ran on the same model: a branch carrying valid (nonzero) assistant usage never re-armed even with a live turn and a small context, which keeps Pi's native usage-threshold trigger as the sole owner on usage-reporting providers, and a zero-usage session below the 90% char/4 estimate of the compaction-aware branch context never re-armed.
+
+After compaction the context-usage percent stays null on a zero-usage provider, so the re-arm measures its own char/4 estimate of the compaction-aware branch context rather than `getContextUsage()`.
+That estimate is what the 90% gate reads, and a legitimate re-fill past 90% re-arms after the quiet window on the next settle.
+
+The opt-in live regression `FM_PI_LIVE_E2E=1 tests/fm-pi-primary-live-e2e.test.sh` covers all three cases against the real Pi binary, on the home's default pre-cached model so the run swaps no model and evicts no loaded one.
+
 ## Semantic busy state
 
 The per-adapter semantic sources behind [`bin/fm-busy-lib.sh`](../../bin/fm-busy-lib.sh) were live-verified on 2026-07-28 against firstmate-launched workers wired exactly as `fm-spawn` writes them.
