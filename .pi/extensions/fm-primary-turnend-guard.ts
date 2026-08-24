@@ -268,10 +268,12 @@ function rearmCompaction(ctx: ExtensionContext): void {
   if (compactionInFlight) return;
   if (Date.now() - lastCompactionAt < compactionRearmQuietMs) return;
   if (Date.now() - lastCompactionAttemptAt < compactionRearmQuietMs) return;
-  // The zero-usage arm gate: no valid assistant usage anywhere in the
-  // branch, the same condition under which pi's own threshold trigger
-  // refuses to act.
-  if (getLastAssistantUsage(ctx.sessionManager.getBranch()) !== undefined) return;
+  // The zero-usage arm gate: no valid assistant usage in the compaction-aware
+  // active context (mirrors estimatedContextPercent's scope below), the same
+  // condition under which pi's own threshold trigger refuses to act. Using
+  // the full unfiltered branch here would let stale pre-compaction usage from
+  // an earlier provider mask an ongoing zero-usage condition post-compaction.
+  if (getLastAssistantUsage(ctx.sessionManager.buildContextEntries()) !== undefined) return;
   const percent = estimatedContextPercent(ctx);
   if (percent === null || percent < compactionRearmPercent) return;
   compactionInFlight = true;
