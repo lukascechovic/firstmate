@@ -3,7 +3,13 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  estimateTokens,
+  getLastAssistantUsage,
+  sessionEntryToContextMessages,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   classifyFirstmateCurrentOperationalText,
   encodeFirstmateOperationalInput,
@@ -196,6 +202,98 @@ function runCdCheck(command: string): Promise<{ code: number; stderr: string }> 
   return runChecker("fm-cd-pretool-check.sh", command);
 }
 
+// Re-arm pi's own threshold compaction for providers that report no stream
+// usage (V4, data/handoff-design/report.md sections 3.3 and 6). On this
+// home's llmserver deployment every assistant message carries all-zero usage
+// (the provider sets compat.supportsUsageInStreaming: false, so pi never
+// requests stream usage), and pi's threshold auto-compaction bails on that:
+// its estimate finds no valid usage and refuses to act on the char/4 estimate
+// alone. The context still grows and the TUI percent still climbs on the
+// estimate, but nothing graceful acts on it until a hard overflow. This
+// re-arms the same trigger here: at or above 90% of the context window -
+// deliberately just under the hosted-provider threshold, the only graceful
+// trigger available on such homes - it calls pi's own compaction engine: pi's
+// summary, pi's compaction entry, pi's session_compact event. The
+// session_compact handler above already re-emits the full digest, which is
+// exactly what a compacted session just lost, so the session heals with no
+// human in the loop.
+//
+// Real cost: the ctx.compact() call is one extra local-model summarization
+// request that can take tens of seconds to minutes on this hardware, and it
+// runs idle (not interactive), so a false-positive trigger has a real but
+// bounded cost, not a correctness risk.
+//
+// Inert on homes where the provider DOES report usage: the arm gate is pi's
+// own "no valid assistant usage in the compaction-aware active context"
+// condition (getLastAssistantUsage mirrors pi's getAssistantUsage: aborted,
+// error, and all-zero usages are not valid usage), which is the exact
+// condition that kills pi's native threshold trigger. Any provider that
+// reports real usage keeps the native trigger as the sole owner, so this
+// fallback never double-compacts there.
+const compactionRearmPercent = 90;
+// After a compaction attempt the digest re-emit and the post-compaction turn
+// settle again well within this window. Suppress re-arming until it passes so
+// a pathological still-over-threshold post-compaction context cannot chain one
+// summarization call after another (a legitimate refill of the context past
+// 90% takes far longer on supervisory turn sizes).
+const compactionRearmQuietMs = 5 * 60 * 1000;
+
+let compactionInFlight = false;
+let lastCompactionAt = 0;
+let lastCompactionAttemptAt = 0;
+
+function estimatedContextPercent(ctx: ExtensionContext): number | null {
+  const contextWindow = ctx.model?.contextWindow ?? 0;
+  if (contextWindow <= 0) return null;
+  // pi's own estimator (the char/4 heuristic the TUI footer percent falls
+  // back to when usage is absent), applied to the compaction-aware active
+  // context: the latest compaction summary plus the kept and subsequent
+  // messages. pi's own getContextUsage percent is null on a zero-usage
+  // provider after any compaction until a valid post-compaction usage appears
+  // (which never does there), so the estimate is the only percent that keeps
+  // working across compactions.
+  let tokens = 0;
+  for (const entry of ctx.sessionManager.buildContextEntries()) {
+    for (const message of sessionEntryToContextMessages(entry)) {
+      tokens += estimateTokens(message);
+    }
+  }
+  return (tokens / contextWindow) * 100;
+}
+
+function rearmCompaction(ctx: ExtensionContext): void {
+  // Only the primary session of this home - the process whose ancestry owns
+  // the home's session lock - may re-arm compaction. Crew and ad-hoc
+  // sessions keep pi's native overflow behavior unchanged.
+  if (lockOwnership() !== "owned") return;
+  if (compactionInFlight) return;
+  if (Date.now() - lastCompactionAt < compactionRearmQuietMs) return;
+  if (Date.now() - lastCompactionAttemptAt < compactionRearmQuietMs) return;
+  // The zero-usage arm gate: no valid assistant usage in the compaction-aware
+  // active context (mirrors estimatedContextPercent's scope below), the same
+  // condition under which pi's own threshold trigger refuses to act. Using
+  // the full unfiltered branch here would let stale pre-compaction usage from
+  // an earlier provider mask an ongoing zero-usage condition post-compaction.
+  if (getLastAssistantUsage(ctx.sessionManager.buildContextEntries()) !== undefined) return;
+  const percent = estimatedContextPercent(ctx);
+  if (percent === null || percent < compactionRearmPercent) return;
+  compactionInFlight = true;
+  lastCompactionAttemptAt = Date.now();
+  try {
+    ctx.compact({
+      onComplete: () => {
+        compactionInFlight = false;
+        lastCompactionAt = Date.now();
+      },
+      onError: () => {
+        compactionInFlight = false;
+      },
+    });
+  } catch {
+    compactionInFlight = false;
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   pi.on?.("session_start", async (event, ctx) => {
     const reason = String((event as { reason?: unknown }).reason ?? "");
@@ -210,6 +308,11 @@ export default function (pi: ExtensionAPI) {
   // Pi's compaction equivalent. The digest is what a compacted session has just
   // lost, so re-emitting it here is the point rather than a side effect.
   pi.on?.("session_compact", async () => {
+    // A completed compaction (manual, threshold, overflow, or this file's own
+    // zero-usage re-arm) clears the in-flight flag and starts the re-arm's
+    // post-compaction quiet window.
+    compactionInFlight = false;
+    lastCompactionAt = Date.now();
     await injectSessionstart(pi, "compact");
   });
 
@@ -226,27 +329,30 @@ export default function (pi: ExtensionAPI) {
     return { block: true, reason: result.stderr.trim() || "denied by the watcher-arm PreToolUse seatbelt" };
   });
 
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (_event, ctx) => {
     if (guardFollowupActive) {
       guardFollowupActive = false;
-      return;
+    } else {
+      const result = await runGuard();
+      if (result.code === 2) {
+        guardFollowupActive = true;
+        try {
+          const content = encodeFirstmateOperationalInput(
+            "turn-end-guard",
+            "TURN WOULD END BLIND - supervision is off. " +
+              "The watcher cycle is missing, failed, or unhealthy. Follow the harness recovery instruction below before ending the turn.\n\n" +
+              result.stderr,
+          );
+          await pi.sendUserMessage(content, { deliverAs: "followUp" });
+        } catch {
+          guardFollowupActive = false;
+        }
+      }
     }
 
-    const result = await runGuard();
-    if (result.code !== 2) return;
-
-    guardFollowupActive = true;
-    try {
-      const content = encodeFirstmateOperationalInput(
-        "turn-end-guard",
-        "TURN WOULD END BLIND - supervision is off. " +
-          "The watcher cycle is missing, failed, or unhealthy. Follow the harness recovery instruction below before ending the turn.\n\n" +
-          result.stderr,
-      );
-      await pi.sendUserMessage(content, { deliverAs: "followUp" });
-    } catch {
-      guardFollowupActive = false;
-    }
+    // After the guard's existing logic, in every settled state: re-arm pi's
+    // own threshold compaction on zero-usage providers (see rearmCompaction).
+    rearmCompaction(ctx);
   });
 
   markLoaded();
