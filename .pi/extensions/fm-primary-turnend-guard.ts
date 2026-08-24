@@ -224,11 +224,12 @@ function runCdCheck(command: string): Promise<{ code: number; stderr: string }> 
 // bounded cost, not a correctness risk.
 //
 // Inert on homes where the provider DOES report usage: the arm gate is pi's
-// own "no valid assistant usage in the branch" condition (getLastAssistantUsage
-// mirrors pi's getAssistantUsage: aborted, error, and all-zero usages are not
-// valid usage), which is the exact condition that kills pi's native threshold
-// trigger. Any provider that reports real usage keeps the native trigger as
-// the sole owner, so this fallback never double-compacts there.
+// own "no valid assistant usage in the compaction-aware active context"
+// condition (getLastAssistantUsage mirrors pi's getAssistantUsage: aborted,
+// error, and all-zero usages are not valid usage), which is the exact
+// condition that kills pi's native threshold trigger. Any provider that
+// reports real usage keeps the native trigger as the sole owner, so this
+// fallback never double-compacts there.
 const compactionRearmPercent = 90;
 // After a compaction attempt the digest re-emit and the post-compaction turn
 // settle again well within this window. Suppress re-arming until it passes so
